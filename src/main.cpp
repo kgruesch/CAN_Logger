@@ -131,6 +131,9 @@ if (!esp_now_is_peer_exist(broadcastPeer.peer_addr)) {
 
 void loop() {
   bool gotFrame = false;
+////////
+  bool gotDmeData = false; // True on the loop pass where a full 0x62 DID reply finished parsing
+////////
   
   if (newESPNOWData) {
     struct_message localCopy;
@@ -153,18 +156,58 @@ void loop() {
     logger.logger = !logger.logger;
     Serial.printf("Logger %s\n", logger.logger ? "On" : "Off");
     neopixelWrite(21, logger.logger ? BLUE : OFF);
+////////
+    // Reset any in-flight DME DID polling state whenever logging is paused,
+    // and re-print the column header if resuming 0x999 DID logging.
+    if (!logger.logger) {
+      resetDmePolling();
+    } else if (logger.did_log) {
+      logger.did_header = false;
+    }
+////////
   }
   else if (input == -2) {
     // Asterisk pressed: Toggle between single frame filtering and absolute logging dump
     logger.ID_all = !logger.ID_all;
     Serial.printf("Log All IDs: %s\n", logger.ID_all ? "ENABLED" : "DISABLED");
+////////
+    // Leaving 0x999 mode immediately disables DME DID polling
+    if (logger.did_log) {
+      logger.did_log = false;
+      resetDmePolling();
+    }
+////////
   }
+////////
+  else if (input == DID_LOG_ID) {
+    // 0x999 entered: Switch to DME DID comparison logging mode.
+    // DID polling only runs while BOTH logger.did_log AND logger.logger are true.
+    logger.did_log    = true;
+    logger.did_header = false;
+    logger.ID_all     = false;
+    logger.ID         = DID_LOG_ID;
+    resetDmePolling();
+    Serial.printf("DID Compare Mode (0x999) ENABLED. Logger is %s (press SPACE to toggle).\n",
+                  logger.logger ? "ON" : "OFF");
+  }
+////////
   else if (input > 0) {
     // Valid 3-nibble Hex ID returned: Force a specific focus frame
     logger.ID = input;
     logger.ID_all = false; 
+////////
+    // Switching to a regular CAN ID immediately disables DME DID polling
+    if (logger.did_log) {
+      logger.did_log = false;
+      resetDmePolling();
+    }
+////////
   }
 
+////////
+  // Single source of truth: DME DID polling & TX only run while 0x999 logging is actively ON
+  bool didPollingActive = (logger.logger && logger.did_log);
+////////
 
   twai_message_t message;
   if (twai_receive(&message, pdMS_TO_TICKS(1)) == ESP_OK) {
@@ -176,9 +219,45 @@ void loop() {
     setAlerts(CANdata, alerts, settings);
     static unsigned long lastCANTime = 0;
     lastCANTime = millis(); 
+////////
+    // Always track external tester traffic on 0x6F1 (passive, no TX) so we know to
+    // stay quiet for 5 seconds even if the user flips 0x999 on right after a scan tool.
+    if (message.identifier == UDS_REQ_ID) {
+      noteExternalDmeTraffic();
+    }
+    // Only feed 0x612 replies into handleDmeFrame() when 0x999 polling is active,
+    // so we never accidentally send Flow Control (0x30) for another tool's session.
+    else if (didPollingActive && message.identifier == UDS_RESP_ID) {
+      gotDmeData = handleDmeFrame(message, CANdata);
+    }
+////////
   }
+
+////////
+  // Drives the DME polling timeout check & event-driven 0x22 request scheduler.
+  // Safely resets and sends nothing if didPollingActive is false.
+  updateDmePolling(didPollingActive, CANdata);
+
+  // 0x999 mode: log ONLY completed DME DID responses alongside CANdata.boost and CANdata.IAT
+  if (didPollingActive && !frameData && gotDmeData) {
+    if (!logger.did_header) {
+      Serial.println("Time  DID_Boost_psi  TMAP_Boost_psi  DID_IAT_C  TMAP_IAT_C  DID_Rail_psi  DID_Lambda  Ambient_mBar  RPM");
+      logger.did_header = true;
+    }
+    Serial.printf("%.3f  %.2f  %.2f  %.2f  %.2f  %.1f  %.3f  %.1f  %d\n",
+                  millis() / 1000.0,
+                  CANdata.dme_boost_psi,
+                  CANdata.boost,
+                  CANdata.dme_iat_c,
+                  CANdata.IAT,
+                  CANdata.dme_rail_psi,
+                  CANdata.dme_lambda,
+                  CANdata.ambient_mBar,
+                  CANdata.rpm);
+  }
+////////
   /// If logging all IDs, throttle printing to not crash terminal
-  if (logger.logger && logger.ID_all && !frameData && gotFrame) {
+  if (logger.logger && logger.ID_all && !logger.did_log && !frameData && gotFrame) {
     float calculated_iat_c = get_tmap_temp(ESPNOWData.IAT_volts);
     if (millis() - timer1 > 5) {
       timer1 = millis();
@@ -192,7 +271,7 @@ void loop() {
     }
   } 
       /// If logging single frame, print every time one is received///////
-  else if (logger.logger && message.identifier == logger.ID && !logger.ID_all && !frameData && gotFrame) { 
+  else if (logger.logger && message.identifier == logger.ID && !logger.ID_all && !logger.did_log && !frameData && gotFrame) { 
     double time = round(millis() / 10.0) / 100;
     Serial.printf("%.3f  ID: 0x%X\t", time, (unsigned int)message.identifier);
     for (int i = 0; i < 8; i++) {
@@ -201,7 +280,7 @@ void loop() {
     }
     Serial.printf("%.1f  %.3f  %.2f  %d\n", CANdata.boost, CANdata.IAT, CANdata.IAT, CANdata.rpm);
   }
-  else if (frameData) {
+  else if (frameData && !logger.did_log) {
   int numFrames = logFrames.Frames.size();
   for (int i = 0; i < numFrames; i++) {
     if (logFrames.Frames[i] == message.identifier) {

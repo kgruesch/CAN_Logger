@@ -37,6 +37,16 @@ struct VehicleData {
         IAT {0}, 
         Oil_pressure {0}, 
         aux_volts {0};
+////////
+    // DME UDS/ISO-TP polled DID values (separate from CANdata.boost and CANdata.IAT
+    // so both can be compared side-by-side during 0x999 logging until verified).
+    // Barometric pressure is NOT polled here because ambient_mBar already comes from 0x3FB.
+    float
+        dme_boost_psi {0.0f},   // DID 0xF40B: absolute MAP minus ambient_mBar, converted to psi
+        dme_rail_psi  {0.0f},   // DID 0xF423: fuel rail pressure converted from kPa to psi
+        dme_lambda    {0.0f},   // DID 0xF434: wideband lambda B1S1 (equivalence ratio)
+        dme_iat_c     {0.0f};   // DID 0xF40F: intake air temperature in deg C
+////////
     bool     
         brakeOn {false}, 
         crzResume {false}, 

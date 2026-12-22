@@ -5,6 +5,9 @@
 #include <vector>
 #include "data_container.h"
 #include "globals.h"
+////////
+#include "driver/twai.h" // Needed for twai_message_t in handleDmeFrame()
+////////
 
 
 
@@ -50,6 +53,74 @@ void CANUpdate(uint32_t id,
                VehicleData&        out);
 
 void setAlerts(VehicleData& data, Alerts& alerts, Settings& settings);
+
+////////
+// --- UDS / ISO-TP DME DID Polling Configuration ---
+// BMW functional addressing on PT-CAN:
+//   Tester -> DME requests go out on 0x6F1 with target byte 0x12 (DME_ADDR).
+//   DME -> Tester replies arrive on 0x612 with target byte 0xF1 (TESTER_ADDR).
+constexpr uint32_t UDS_REQ_ID  = 0x6F1;
+constexpr uint32_t UDS_RESP_ID = 0x612;
+constexpr uint8_t  DME_ADDR    = 0x12;
+constexpr uint8_t  TESTER_ADDR = 0xF1;
+
+// Polling timing (in ms)
+constexpr uint32_t DME_POLL_INTERVAL_MS = 50;   // Delay between completed reply and next 0x22 request (~20 Hz max)
+constexpr uint32_t DME_RESP_TIMEOUT_MS  = 100;  // Abort and retry if DME stops answering mid-transaction
+
+// Unit conversion helpers
+constexpr float KPA_TO_PSI  = 0.1450377f;   // 1 kPa  = 0.1450377 psi
+constexpr float MBAR_TO_PSI = 0.01450377f;  // 1 mBar = 0.01450377 psi
+
+// List of UDS 0x22 DIDs batched into a single multi-frame request.
+// Note: 0xF433 (barometric pressure) was removed because CANdata.ambient_mBar is
+// already broadcast on CAN frame 0x3FB (Atmos_ID).
+// Add your MG1 Oil Pressure DID here (and in parseMultiDidResponse) once captured.
+const uint16_t BATCH_DIDS[] = {
+    0xF40B, // Boost / MAP (1 byte: absolute kPa)
+    0xF423, // Fuel Rail Pressure (2 bytes: raw * 10 kPa)
+    0xF434, // Wideband Lambda B1S1 (2 bytes: raw / 32768.0)
+    0xF40F  // Intake Air Temperature (1 byte: raw - 40 deg C)
+};
+constexpr uint8_t NUM_DIDS = sizeof(BATCH_DIDS) / sizeof(BATCH_DIDS[0]);
+
+// Polling state machine enum: either idle/ready or waiting for the DME to reply
+enum DmePollState {
+    DME_POLL_IDLE,
+    DME_POLL_WAITING_RESP
+};
+
+// --- DME UDS / ISO-TP Helper Functions ---
+// Handles a single incoming CAN frame from UDS_RESP_ID (0x612).
+// Returns true ONLY when a complete 0x62 multi-DID reply has been parsed into `data`.
+bool handleDmeFrame(const twai_message_t& rx, VehicleData& data);
+
+// Sends remaining Consecutive Frames (0x2x) for our multi-frame 0x22 request
+// after the DME answers with Flow Control (0x30 ClearToSend).
+void sendPendingTxConsecutiveFrames(uint8_t blockSize, uint8_t stMin);
+
+// Builds and transmits a UDS 0x22 ReadDataByIdentifier request for BATCH_DIDS.
+void sendMultiDidRequest();
+
+// Sends an ISO-TP Flow Control (0x30 ContinueToSend) frame so the DME streams
+// the remaining Consecutive Frames of a multi-frame reply.
+void sendRxFlowControl();
+
+// Walks a completed UDS 0x62 positive response payload and updates `data.dme_*`.
+void parseMultiDidResponse(const uint8_t* buf, uint16_t len, VehicleData& data);
+
+// Call once per loop(). Runs timeout recovery and fires the next batch request
+// ONLY when `active` is true (0x999 logging enabled), engine RPM > 400, and no
+// external tester (e.g., ISTA/BM3/MHD) has used 0x6F1 in the last 5 seconds.
+void updateDmePolling(bool active, const VehicleData& data);
+
+// Call whenever any 0x6F1 frame is received on the bus (another scan tool talking).
+// Delays our polling for 5 seconds and aborts any in-flight request so we don't collide.
+void noteExternalDmeTraffic();
+
+// Clears any in-flight ISO-TP TX/RX state and returns the poll state machine to idle.
+void resetDmePolling();
+////////
 
 struct FrameLogging {
     std::vector<int> Frames {0x314, 0x302, 0x18D, 0x163, 0x08F, 0x0DC, 0x2C5, 0x2C4, 0x281, 0x0F3};
