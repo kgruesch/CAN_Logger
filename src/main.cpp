@@ -49,22 +49,30 @@ TaskHandle_t CANReaderTask;
 TaskHandle_t SensorTask;
 
 float get_tmap_temp(float v_out) {
-    if (v_out <= 0.1 || v_out >= 4.9) return -999.0; // Fail bounds
-    
-    // Step 1: Get NTC resistance
-    float R_ntc = (4700.0 * v_out) / (5.0 - v_out);
-    
-    // Step 2: Set constants 
-    const float T0 = 298.15;        // 25 C in Kelvin
-    const float R0 = 2252.0;        // Note the decimal: Force float parsing!
-    const float BETA = 3947.0;      
-    
-    // Step 3: Calc Steinhart-Hart / Beta model
-    float steinhart = log(R_ntc / 2252.0f) / BETA; 
-    steinhart += 1.0f / T0;
-    
-    float temp_k = 1.0f / steinhart;
-    return temp_k - 273.15f; // Outputs true Celsius cleanly without dropping to zero
+    if (v_out <= 0.1f || v_out >= 4.9f) return -999.0f; // Fail bounds
+
+    // Bosch MG1 DME internal E96 pull-up resistor (2.21 kOhm)
+    const float R_PULLUP = 2210.0f;
+    float R_ntc = (R_PULLUP * v_out) / (5.0f - v_out);
+
+    // Steinhart-Hart coefficients fitted to Bosch PST 4 (13628637900) table
+    const float A = 1.30335e-3f;
+    const float B = 2.58835e-4f;
+    const float C = 1.69390e-7f;
+
+    float lnR = log(R_ntc);
+    float inv_T = A + (B * lnR) + (C * lnR * lnR * lnR);
+
+    return (1.0f / inv_T) - 273.15f;
+}
+
+float get_tmap_boost_mbar(float v_map) {
+    if (v_map <= 0.35f || v_map >= 4.70f) return -999.0f; // Sensor fault bounds
+
+    // Bosch 2.5-bar linear transfer function (200 mBar @ 0.40V, 2500 mBar @ 4.65V)
+    float map_mbar = (v_map * 541.1765f) - 16.4706f;
+
+    return map_mbar - CANdata.ambient_mBar;
 }
 
 void OnDataRecv(const uint8_t *mac, const uint8_t *data, int len) {
@@ -131,9 +139,11 @@ void loop() {
     newESPNOWData = false;
     portEXIT_CRITICAL(&dataMux);
 
-    localCopy.boost_mBar -= CANdata.ambient_mBar;
-    // CANdata.IAT = get_tmap_temp(localCopy.IAT_volts);
-    CANdata.IAT = localCopy.IAT_volts;
+    // CANdata.boost = (localCopy.boost_mBar - CANdata.ambient_mBar) * 0.014504f - 0.2f;
+    CANdata.boost = get_tmap_boost_mbar(localCopy.boost_volts) * 0.014504f - 0.2f; // Convert mBar to PSI and apply offset
+    CANdata.IAT = get_tmap_temp(localCopy.IAT_volts);
+    CANdata.Oil_pressure = localCopy.Oil_pres_kPa;
+    CANdata.aux_volts = localCopy.aux_volts;
   }
 
   int input = handleSerialCommands();
@@ -178,7 +188,7 @@ void loop() {
         Serial.print(i >= message.data_length_code ? " X" : String(message.data[i]));
         Serial.print("  ");
       }
-      Serial.printf("%.1f  %.1f  %.2f  %d\n", ESPNOWData.boost_mBar, CANdata.IAT, CANdata.rpm, CANdata.throttle);
+      Serial.printf("%.1f  %.1f  %.2f  %d\n", CANdata.boost, CANdata.IAT, CANdata.rpm, CANdata.throttle);
     }
   } 
       /// If logging single frame, print every time one is received///////
@@ -189,7 +199,7 @@ void loop() {
       Serial.print(i >= message.data_length_code ? " X" : String(message.data[i]));
       Serial.print("  ");
     }
-    Serial.printf("%.1f  %.3f  %.2f  %d\n", ESPNOWData.boost_mBar, CANdata.IAT, ESPNOWData.IAT_volts, CANdata.rpm);
+    Serial.printf("%.1f  %.3f  %.2f  %d\n", CANdata.boost, CANdata.IAT, CANdata.IAT_volts, CANdata.rpm);
   }
   else if (frameData) {
   int numFrames = logFrames.Frames.size();
@@ -217,7 +227,7 @@ void loop() {
     double timestamp = millis() / 1000.0;
     Serial.printf("%.3f  ", timestamp);
     for (int i = 0; i < numFrames; i++) Serial.printf("%d  ", logFrames.data[i]);
-    Serial.printf("%.2f  %.2f  %d  %d  %d  %d\n", ESPNOWData.boost_mBar, CANdata.IAT, CANdata.rpm, CANdata.throttle, CANdata.torque_E, CANdata.torque_G);
+    Serial.printf("%.2f  %.2f  %d  %d  %d  %d\n", CANdata.boost, CANdata.IAT, CANdata.rpm, CANdata.throttle, CANdata.torque_E, CANdata.torque_G);
     }
   }
       
