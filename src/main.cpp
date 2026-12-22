@@ -199,7 +199,7 @@ void loop() {
       Serial.print(i >= message.data_length_code ? " X" : String(message.data[i]));
       Serial.print("  ");
     }
-    Serial.printf("%.1f  %.3f  %.2f  %d\n", CANdata.boost, CANdata.IAT, CANdata.IAT_volts, CANdata.rpm);
+    Serial.printf("%.1f  %.3f  %.2f  %d\n", CANdata.boost, CANdata.IAT, CANdata.IAT, CANdata.rpm);
   }
   else if (frameData) {
   int numFrames = logFrames.Frames.size();

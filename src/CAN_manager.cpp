@@ -22,6 +22,7 @@ void CAN_start(int version) // arg is board version, some pins change between th
     GPIO_OUTPUT_SET(CAN_enable, 0);
     delay(150);
     twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(GPIO_TX, GPIO_RX, TWAI_MODE_LISTEN_ONLY); 
+    g_config.rx_queue_len = 64;
     twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS();
     twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
 
@@ -34,7 +35,7 @@ void CAN_start(int version) // arg is board version, some pins change between th
 void CANUpdate(uint32_t frameID,
                const uint8_t *frame,   // raw pointer to payload
                uint8_t         len,    // DLC (0–8)
-               bool            extd,   // add the ext-ID flag while you’re here
+               bool            extd,   // add the ext-ID flag 
                VehicleData&    data){    
 
     int x = 0;
@@ -44,13 +45,14 @@ void CANUpdate(uint32_t frameID,
     float val = 0;
     float brake2;
     
+    
 
     switch (frameID)
     { 
         case gearID:
             data.gear = (frame[5] & 0x0F) - 4; // gear, 4-bit 50Hz
             x = frame[2] << 8 | (frame[1]);
-            data.tachometer = round(x * 0.6288); // 16-bit value, 0-65536
+            data.tachometer = round(x * 0.622); // 16-bit value, 0-65536
             break;
 
         case temps:
@@ -61,8 +63,10 @@ void CANUpdate(uint32_t frameID,
         case rpmID: // 16bit 
             x = frame[6] << 8 | (frame[5]);
             data.rpm = round(x / 4); // 16-bit value, 0-65536
-            data.torque_E = ((frame[3] << 8) | frame[2]) & 0x0FFF;
-            data.torque_G = (((frame[4] << 8) | frame[3]) >> 4) & 0x0FFF;
+            x = ((frame[3] << 8) | frame[2]) & 0x0FFF;
+            data.torque_E = x / 2 -1023.5; // engine torque in N-m
+            x = (((frame[4] << 8) | frame[3]) >> 4) & 0x0FFF;
+            data.torque_G = x / 2 -1023.5; // gearbox torque in N-m
             break;
             
         case gearTemp:
@@ -81,7 +85,14 @@ void CANUpdate(uint32_t frameID,
             break;
 
         case modeID: //drive mode, 1Hz/subscription
-            data.modeData = frame[4];
+            if (frame[4] == 0x14 || frame[4] == 0x24) 
+            {
+                data.modeData = 0x14; // invalid mode
+            }
+            else 
+            {
+                data.modeData = frame[4];
+            }
             break;
 
         case shiftMode:
@@ -93,21 +104,31 @@ void CANUpdate(uint32_t frameID,
             if (settings.tireType == 0) data.speed = data.speed * 0.97f;
             break;
 
+        
         case cruiseID:
-            data.crzResume =    (frame[2] == 0x10)? true : false;
-            data.ToggleUp =     (frame[3] == 0x01)? true : false;
-            data.ToggleUpUp =   (frame[3] == 0x02)? true : false;
-            data.ToggleDown =   (frame[3] == 0x05)? true : false;
+            data.ToggleUp       = false;
+            data.ToggleUpUp     = false;
+            data.ToggleDown     = false;
+            data.ToggleDownDown = false;
+            data.crz_neutral = false;
+            switch (frame[3])
+            {
+                case 0x01: data.ToggleUp        = true; break;
+                case 0x02: data.ToggleUpUp      = true; break;
+                case 0x05: data.ToggleDown      = true; break;
+                case 0x06: data.ToggleDownDown  = true; break;
+                default:   data.crz_neutral     = true; break;
+            }
             break;
 
-        case cruiseStatus:
-            data.crzOn  = frame[2] != 0xE0? true : false; //0xE0 = off, 0x28 = on, 
-            data.crzSet = frame[2] == 0x28? true : false;
+        case cruiseStatus: //0xE0 = off, 0x28 = on, 0x2A = set
+            data.crzOn = frame[2] == 0xE0? false : true;
+            data.crzSet =frame[2] == 0x2A? true : false;  // currently unused
             break;
 
         case ethanolID:
-            data.ethContent = frame[0]; //%
-            data.fuelTemp   = frame[1] - 40; //°C
+            data.ethContent = frame[0]; // %
+            data.fuelTemp   = frame[1] - 40; // in °C
             break;
 
         case accel_yID:
@@ -136,7 +157,7 @@ void CANUpdate(uint32_t frameID,
             } 
             
             value = (frame[3] << 8 | frame[2]);
-            data.brake = (31875-value) / 70;
+            data.brake = (32000-value) / 70;
             prevData.brake  = data.brake;
             data.brake = (data.brake <= 1) ? 0 : data.brake;
             break;
@@ -145,12 +166,15 @@ void CANUpdate(uint32_t frameID,
             data.brakeOn = (frame[6] == 0x30)? false : true;
             break;
 
-        case Pressure_ID:
+        case Atmos_ID:
             data.ambient_mBar = frame[0] * 2 + 598;
-            // Serial.println(data.ambient_mBar);
+            break;
+
+        case fuelInfo_ID:
+            data.DTE = (frame[7] << 8 | frame[6]) / 16.0f; 
+            data.odom = ((uint32_t)(frame[2] & 0x0F) << 16) | ((uint32_t)frame[1] << 8) |  (uint32_t)frame[0];
             break;
     }
-    
 }
 
 void setAlerts(VehicleData& CANdata, Alerts& alerts, Settings& settings ) {
