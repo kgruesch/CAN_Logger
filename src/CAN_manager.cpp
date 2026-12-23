@@ -21,7 +21,8 @@ void CAN_start(int version) // arg is board version, some pins change between th
     CAN_enable = (version == 1) ? GPIO_NUM_7 : GPIO_NUM_1;
     GPIO_OUTPUT_SET(CAN_enable, 0);
     delay(150);
-    twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(GPIO_TX, GPIO_RX, TWAI_MODE_LISTEN_ONLY); 
+    twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(GPIO_TX, GPIO_RX, TWAI_MODE_LISTEN_ONLY);
+    g_config.rx_queue_len = 256;   // default is 5 
     twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS();
     twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
 

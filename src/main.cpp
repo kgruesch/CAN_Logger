@@ -18,8 +18,6 @@
 #include <driver/gpio.h>
 volatile bool newESPNOWData = false;
 
-
-
 // Globals
 portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
 uint8_t macAddr[6];
@@ -37,6 +35,47 @@ PreviousData prevData;
 Flags flags;
 Timers timers;
 FrameLogging logFrames;
+
+// ---- Event marker button ----
+// GPIO 5 is driven LOW and acts as the ground leg. The switch connects it to GPIO 6,
+// which uses the internal pullup, so a press pulls GPIO 6 low.
+// (If you wired it the other way around, just swap these two numbers.)
+#define MARK_GND_PIN 5
+#define MARK_PIN     2
+#define MARK_DEBOUNCE_MS 30
+#define MARK_FLASH_MS    150
+
+uint32_t markCount = 0;
+unsigned long markFlashUntil = 0;
+
+void checkMarkButton() {
+  static bool lastReading = HIGH;
+  static bool stableState = HIGH;
+  static unsigned long lastChange = 0;
+
+  bool reading = digitalRead(MARK_PIN);
+  if (reading != lastReading) {
+    lastChange = millis();
+    lastReading = reading;
+  }
+
+  // Reading has been steady long enough and differs from the accepted state
+  if ((millis() - lastChange) > MARK_DEBOUNCE_MS && reading != stableState) {
+    stableState = reading;
+    if (stableState == LOW) {            // pressed (falling edge only)
+      markCount++;
+      Serial.printf("%.3f  MARK  %u\n", millis() / 1000.0, (unsigned int)markCount);
+      neopixelWrite(21, 255, 255, 255);  // white flash as confirmation
+      markFlashUntil = millis() + MARK_FLASH_MS;
+    }
+  }
+
+  // End the flash and put the LED back to the logger-state color
+  if (markFlashUntil && millis() > markFlashUntil) {
+    markFlashUntil = 0;
+    neopixelWrite(21, logger.logger ? BLUE : OFF);
+  }
+}
 
 typedef struct ESPNOWData {
   float boost_volts, boost_mBar, IAT_volts, Oil_pres_kPa, aux_volts;
@@ -87,10 +126,28 @@ void OnDataRecv(const uint8_t *mac, const uint8_t *data, int len) {
   neopixelWrite(21, BLUE);
 }
 
+// One short line per frame: time, ID, DLC, hex bytes
+static void printFrame(const twai_message_t &m) {
+  char line[80];
+  int n = snprintf(line, sizeof(line), "%.3f  %03X  %d ",
+                   millis() / 1000.0, (unsigned int)m.identifier, m.data_length_code);
+  for (int i = 0; i < m.data_length_code && i < 8; i++) {
+    n += snprintf(line + n, sizeof(line) - n, " %02X", m.data[i]);
+  }
+  line[n++] = '\n';
+  Serial.write((const uint8_t *)line, n);
+}
+
 void setup() {
   neopixelWrite(21, OFF);
   GPIO_OUTPUT_SET(GPIO_NUM_7, 1);
   GPIO_OUTPUT_SET(GPIO_NUM_10, 1);
+
+  // Marker button: GPIO 5 = ground leg, GPIO 6 = input with pullup
+  pinMode(MARK_GND_PIN, OUTPUT);
+  digitalWrite(MARK_GND_PIN, LOW);
+  pinMode(MARK_PIN, INPUT_PULLUP);
+
   Serial.begin(115200);
 
   
@@ -131,6 +188,8 @@ if (!esp_now_is_peer_exist(broadcastPeer.peer_addr)) {
 
 void loop() {
   bool gotFrame = false;
+
+  checkMarkButton();
   
   if (newESPNOWData) {
     struct_message localCopy;
@@ -177,29 +236,13 @@ void loop() {
     static unsigned long lastCANTime = 0;
     lastCANTime = millis(); 
   }
-  /// If logging all IDs, throttle printing to not crash terminal
+  /// Logging all IDs: every frame, no throttle (native USB + file capture can keep up)
   if (logger.logger && logger.ID_all && !frameData && gotFrame) {
-    float calculated_iat_c = get_tmap_temp(ESPNOWData.IAT_volts);
-    if (millis() - timer1 > 5) {
-      timer1 = millis();
-      double time = round(millis() / 10.0) / 100;
-      Serial.printf("%.3f  ID: 0x%X  ", time, (unsigned int)message.identifier);
-      for (int i = 0; i < 8; i++) {
-        Serial.print(i >= message.data_length_code ? " X" : String(message.data[i]));
-        Serial.print("  ");
-      }
-      Serial.printf("%.1f  %.1f  %.2f  %d\n", CANdata.boost, CANdata.IAT, CANdata.rpm, CANdata.throttle);
-    }
-  } 
-      /// If logging single frame, print every time one is received///////
-  else if (logger.logger && message.identifier == logger.ID && !logger.ID_all && !frameData && gotFrame) { 
-    double time = round(millis() / 10.0) / 100;
-    Serial.printf("%.3f  ID: 0x%X\t", time, (unsigned int)message.identifier);
-    for (int i = 0; i < 8; i++) {
-      Serial.print(i >= message.data_length_code ? " X" : String(message.data[i]));
-      Serial.print("  ");
-    }
-    Serial.printf("%.1f  %.3f  %.2f  %d\n", CANdata.boost, CANdata.IAT, CANdata.IAT_volts, CANdata.rpm);
+    printFrame(message);
+  }
+  /// Logging a single ID: print every time it's received
+  else if (logger.logger && message.identifier == logger.ID && !logger.ID_all && !frameData && gotFrame) {
+    printFrame(message);
   }
   else if (frameData) {
   int numFrames = logFrames.Frames.size();
@@ -232,4 +275,3 @@ void loop() {
   }
       
 }
-  
