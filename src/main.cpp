@@ -13,9 +13,8 @@
 #include <esp_wifi.h>
 #include "logger.h"
 #include "SPIFFS.h" 
-
-
 #include <driver/gpio.h>
+
 volatile bool newESPNOWData = false;
 
 // Globals
@@ -37,16 +36,14 @@ Timers timers;
 FrameLogging logFrames;
 
 // ---- Event marker button ----
-// GPIO 5 is driven LOW and acts as the ground leg. The switch connects it to GPIO 6,
-// which uses the internal pullup, so a press pulls GPIO 6 low.
-// (If you wired it the other way around, just swap these two numbers.)
+// GPIO 5 is driven LOW and acts as the ground leg. The switch connects it to GPIO 2,
+// which uses the internal pullup, so a press pulls GPIO 2 low.
 #define MARK_GND_PIN 5
 #define MARK_PIN     2
 #define MARK_DEBOUNCE_MS 30
-#define MARK_FLASH_MS    150
 
 uint32_t markCount = 0;
-unsigned long markFlashUntil = 0;
+bool markHeld = false;
 
 void checkMarkButton() {
   static bool lastReading = HIGH;
@@ -62,18 +59,16 @@ void checkMarkButton() {
   // Reading has been steady long enough and differs from the accepted state
   if ((millis() - lastChange) > MARK_DEBOUNCE_MS && reading != stableState) {
     stableState = reading;
-    if (stableState == LOW) {            // pressed (falling edge only)
+    if (stableState == LOW) {            // pressed (falling edge)
       markCount++;
-      Serial.printf("%.3f  MARK  %u\n", millis() / 1000.0, (unsigned int)markCount);
-      neopixelWrite(21, 255, 255, 255);  // white flash as confirmation
-      markFlashUntil = millis() + MARK_FLASH_MS;
+      markHeld = true;
+      Serial.printf("%.3f  MARK_START  %u\n", millis() / 1000.0, (unsigned int)markCount);
+      neopixelWrite(21, 255, 255, 255);  // hold white while pressed
+    } else {                             // released (rising edge)
+      markHeld = false;
+      Serial.printf("%.3f  MARK_END    %u\n", millis() / 1000.0, (unsigned int)markCount);
+      neopixelWrite(21, logger.logger ? BLUE : OFF);
     }
-  }
-
-  // End the flash and put the LED back to the logger-state color
-  if (markFlashUntil && millis() > markFlashUntil) {
-    markFlashUntil = 0;
-    neopixelWrite(21, logger.logger ? BLUE : OFF);
   }
 }
 
@@ -123,7 +118,9 @@ void OnDataRecv(const uint8_t *mac, const uint8_t *data, int len) {
   memcpy(&ESPNOWData, data, sizeof(ESPNOWData));
   newESPNOWData = true;
   portEXIT_CRITICAL(&dataMux);
-  neopixelWrite(21, BLUE);
+  if (!markHeld) {
+    neopixelWrite(21, BLUE);
+  }
 }
 
 // One short line per frame: time, ID, DLC, hex bytes
@@ -139,31 +136,29 @@ static void printFrame(const twai_message_t &m) {
 }
 
 void setup() {
-  neopixelWrite(21, OFF);
+  neopixelWrite(21, GREEN);
   GPIO_OUTPUT_SET(GPIO_NUM_7, 1);
   GPIO_OUTPUT_SET(GPIO_NUM_10, 1);
 
-  // Marker button: GPIO 5 = ground leg, GPIO 6 = input with pullup
+  // Marker button: GPIO 5 = ground leg, GPIO 2 = input with pullup
   pinMode(MARK_GND_PIN, OUTPUT);
   digitalWrite(MARK_GND_PIN, LOW);
   pinMode(MARK_PIN, INPUT_PULLUP);
 
   Serial.begin(115200);
 
-  
-  // delay(800);
   Serial.println("Serial on");
   Serial.printf("log Rate set to: %d ms\n", settings.logRate);
   CAN_start(2);
   Serial.println("CAN started");
-  // neopixelWrite(21, BLUE);
+
   WiFi.mode(WIFI_STA);
   esp_wifi_set_promiscuous(true);
-  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); // Pick your channel
+  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
   esp_wifi_set_promiscuous(false);
   WiFi.disconnect();
   Serial.print("Receiver MAC: ");
-  Serial.println(WiFi.macAddress()); // This returns a String, e.g. "34:B7:DA:59:0A:E4"
+  Serial.println(WiFi.macAddress());
   delay(100);
 
   if (esp_now_init() == ESP_OK) 
@@ -175,13 +170,13 @@ void setup() {
   broadcastPeer.channel = 0;
   broadcastPeer.encrypt = false;
 
-if (!esp_now_is_peer_exist(broadcastPeer.peer_addr)) {
-  if (esp_now_add_peer(&broadcastPeer) == ESP_OK) {
-    Serial.println("Broadcast peer added");
-  } else {
-    Serial.println("Failed to add broadcast peer");
+  if (!esp_now_is_peer_exist(broadcastPeer.peer_addr)) {
+    if (esp_now_add_peer(&broadcastPeer) == ESP_OK) {
+      Serial.println("Broadcast peer added");
+    } else {
+      Serial.println("Failed to add broadcast peer");
+    }
   }
-}
   
   WiFi.macAddress(macAddr);
 }
@@ -198,8 +193,7 @@ void loop() {
     newESPNOWData = false;
     portEXIT_CRITICAL(&dataMux);
 
-    // CANdata.boost = (localCopy.boost_mBar - CANdata.ambient_mBar) * 0.014504f - 0.2f;
-    CANdata.boost = get_tmap_boost_mbar(localCopy.boost_volts) * 0.014504f - 0.2f; // Convert mBar to PSI and apply offset
+    CANdata.boost = get_tmap_boost_mbar(localCopy.boost_volts) * 0.014504f - 0.2f;
     CANdata.IAT = get_tmap_temp(localCopy.IAT_volts);
     CANdata.Oil_pressure = localCopy.Oil_pres_kPa;
     CANdata.aux_volts = localCopy.aux_volts;
@@ -211,7 +205,9 @@ void loop() {
     // Spacebar pressed: Toggle entire logging engine state
     logger.logger = !logger.logger;
     Serial.printf("Logger %s\n", logger.logger ? "On" : "Off");
-    neopixelWrite(21, logger.logger ? BLUE : OFF);
+    if (!markHeld) {
+      neopixelWrite(21, logger.logger ? BLUE : OFF);
+    }
   }
   else if (input == -2) {
     // Asterisk pressed: Toggle between single frame filtering and absolute logging dump
@@ -224,7 +220,6 @@ void loop() {
     logger.ID_all = false; 
   }
 
-
   twai_message_t message;
   if (twai_receive(&message, pdMS_TO_TICKS(1)) == ESP_OK) {
     gotFrame = true;
@@ -236,6 +231,7 @@ void loop() {
     static unsigned long lastCANTime = 0;
     lastCANTime = millis(); 
   }
+
   /// Logging all IDs: every frame, no throttle (native USB + file capture can keep up)
   if (logger.logger && logger.ID_all && !frameData && gotFrame) {
     printFrame(message);
@@ -245,33 +241,32 @@ void loop() {
     printFrame(message);
   }
   else if (frameData) {
-  int numFrames = logFrames.Frames.size();
-  for (int i = 0; i < numFrames; i++) {
-    if (logFrames.Frames[i] == message.identifier) {
-      int startByte = logFrames.startByte[i];
-      if (logFrames.size[i] == 16) {
-        uint16_t data = message.data[startByte + 1] << 8 | message.data[startByte];
-        logFrames.data[i] = logFrames.mask[i] ? data & 0x0FFF : data;
-      } else {
-        logFrames.data[i] = message.data[startByte];
+    int numFrames = logFrames.Frames.size();
+    for (int i = 0; i < numFrames; i++) {
+      if (logFrames.Frames[i] == message.identifier) {
+        int startByte = logFrames.startByte[i];
+        if (logFrames.size[i] == 16) {
+          uint16_t data = message.data[startByte + 1] << 8 | message.data[startByte];
+          logFrames.data[i] = logFrames.mask[i] ? data & 0x0FFF : data;
+        } else {
+          logFrames.data[i] = message.data[startByte];
+        }
       }
     }
-  }
-  if (millis() - timer2 > settings.logRate) {
-    timer2 = millis();
-    if (!header) {
-      Serial.print("Time  ");
-      for (int i = 0; i < numFrames; i++) {
-        Serial.printf("0x%X-%d  ", logFrames.Frames[i], logFrames.startByte[i]);
+    if (millis() - timer2 > settings.logRate) {
+      timer2 = millis();
+      if (!header) {
+        Serial.print("Time  ");
+        for (int i = 0; i < numFrames; i++) {
+          Serial.printf("0x%X-%d  ", logFrames.Frames[i], logFrames.startByte[i]);
+        }
+        Serial.println("MAP  IAT  RPM  Thr  Torque_E  Torque_G");
+        header = true;
       }
-      Serial.println("MAP  IAT  RPM  Thr  Torque_E  Torque_G");
-      header = true;
-    }
-    double timestamp = millis() / 1000.0;
-    Serial.printf("%.3f  ", timestamp);
-    for (int i = 0; i < numFrames; i++) Serial.printf("%d  ", logFrames.data[i]);
-    Serial.printf("%.2f  %.2f  %d  %d  %d  %d\n", CANdata.boost, CANdata.IAT, CANdata.rpm, CANdata.throttle, CANdata.torque_E, CANdata.torque_G);
+      double timestamp = millis() / 1000.0;
+      Serial.printf("%.3f  ", timestamp);
+      for (int i = 0; i < numFrames; i++) Serial.printf("%d  ", logFrames.data[i]);
+      Serial.printf("%.2f  %.2f  %d  %d  %d  %d\n", CANdata.boost, CANdata.IAT, CANdata.rpm, CANdata.throttle, CANdata.torque_E, CANdata.torque_G);
     }
   }
-      
 }
